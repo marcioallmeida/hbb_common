@@ -68,7 +68,7 @@ lazy_static::lazy_static! {
     static ref ONLINE: Mutex<HashMap<String, i64>> = Default::default();
     pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());
     pub static ref EXE_RENDEZVOUS_SERVER: RwLock<String> = Default::default();
-    pub static ref APP_NAME: RwLock<String> = RwLock::new("MTecRemoto".to_owned());
+    pub static ref APP_NAME: RwLock<String> = RwLock::new("GestaoTIRemote".to_owned());
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
@@ -200,6 +200,45 @@ macro_rules! serde_field_bool {
 pub enum NetworkType {
     Direct,
     ProxySocks,
+}
+
+/// Arquivo gravado na pasta de instalacao com o codigo do cliente.
+pub const MTEC_CLIENT_FILE: &str = "mtec-cliente.txt";
+
+/// Codigo do cliente (100 a 999) no nome do instalador: `gestaotiremote-id100.exe`.
+fn mtec_code_from_name(name: &str) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    let found = name.match_indices("-id").find_map(|(i, _)| {
+        let code = name.get(i + 3..i + 6)?;
+        let next = name.as_bytes().get(i + 6);
+        let valid = code.bytes().all(|b| b.is_ascii_digit())
+            && !code.starts_with('0')
+            && !next.map_or(false, |b| b.is_ascii_alphanumeric());
+        valid.then(|| code.to_owned())
+    });
+    found
+}
+
+/// Codigo gravado na pasta de instalacao.
+pub fn mtec_client_code_in<P: AsRef<Path>>(dir: P) -> Option<String> {
+    let text = fs::read_to_string(dir.as_ref().join(MTEC_CLIENT_FILE)).ok()?;
+    mtec_code_from_name(&format!("-id{}", text.trim()))
+}
+
+/// Codigo do cliente deste programa: do nome do instalador ou, ja instalado, do arquivo.
+pub fn mtec_client_code() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    // O autoextraivel informa o nome original do instalador nesta variavel.
+    let name = std::env::var("RUSTDESK_APPNAME")
+        .ok()
+        .or_else(|| exe.file_name().map(|n| n.to_string_lossy().into_owned()));
+    name.and_then(|n| mtec_code_from_name(&n))
+        .or_else(|| mtec_client_code_in(exe.parent()?))
+}
+
+/// ID de computador de um cliente: o codigo seguido de 6 digitos.
+fn mtec_id(code: &str, number: u32) -> String {
+    format!("{}{:06}", code, number % 1_000_000)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
@@ -783,6 +822,17 @@ impl Config {
                 }
             }
         }
+        // Cliente definido pelo instalador: o ID precisa comecar pelo codigo dele.
+        if let Some(code) = mtec_client_code() {
+            if !config.id.starts_with(&code) {
+                if let Some(id) = Config::gen_id() {
+                    config.id = id;
+                    config.key_confirmed = false;
+                    config.keys_confirmed = Default::default();
+                    store = true;
+                }
+            }
+        }
         if store {
             config.store();
         }
@@ -1163,6 +1213,18 @@ impl Config {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn gen_id() -> Option<String> {
+        if let Some(code) = mtec_client_code() {
+            // Mesma placa de rede, mesmo ID: o instalador e o servico chegam ao mesmo numero.
+            let number = match mac_address::get_mac_address() {
+                Ok(Some(ma)) => {
+                    use sha2::{Digest, Sha256};
+                    let hash = Sha256::digest(ma.bytes());
+                    u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]])
+                }
+                _ => rand::thread_rng().gen(),
+            };
+            return Some(mtec_id(&code, number));
+        }
         let hostname_as_id = BUILTIN_SETTINGS
             .read()
             .unwrap()
@@ -1416,7 +1478,10 @@ impl Config {
         // to-do: how about if one ip register a lot of ids?
         let id = Self::get_id();
         let mut rng = rand::thread_rng();
-        let new_id = rng.gen_range(1_000_000_000..2_000_000_000).to_string();
+        let new_id = match mtec_client_code() {
+            Some(code) => mtec_id(&code, rng.gen_range(0..1_000_000)),
+            None => rng.gen_range(1_000_000_000..2_000_000_000).to_string(),
+        };
         Config::set_id(&new_id);
         log::info!("id updated from {} to {}", id, new_id);
     }
